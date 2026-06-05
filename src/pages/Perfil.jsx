@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from 'react'
 import { useNavigate } from 'react-router-dom'
 import { useAuth } from '../contexts/AuthContext'
 import { useSettings } from '../contexts/SettingsContext'
+import { useToast } from '../contexts/ToastContext'
 import { supabase } from '../lib/supabase'
 import AvatarComp from '../components/Avatar'
 
@@ -50,13 +51,88 @@ function calcProgresiónEjercicio(sesiones, nombre) {
   return sesiones
     .filter(s => s.ejercicios?.some(e => e.nombre === nombre))
     .map(s => {
-      const ej  = s.ejercicios.find(e => e.nombre === nombre)
-      const max = Math.max(0, ...(ej.series?.filter(x => x.completada).map(x => x.pesoReal ?? 0) ?? []))
-      return { label: s.fecha?.slice(5).replace('-', '/'), y: max, fecha: s.fecha }
+      const ej = s.ejercicios.find(e => e.nombre === nombre)
+      let maxPeso = 0, maxReps = 0
+      for (const x of ej.series?.filter(x => x.completada) ?? []) {
+        if ((x.pesoReal ?? 0) > maxPeso) { maxPeso = x.pesoReal ?? 0; maxReps = x.repsReal ?? 0 }
+      }
+      return { label: s.fecha?.slice(5).replace('-', '/'), y: maxPeso, reps: maxReps, fecha: s.fecha }
     })
     .filter(x => x.y > 0)
     .sort((a, b) => a.fecha.localeCompare(b.fecha))
     .slice(-12)
+}
+
+/* ── Racha de días ── */
+function calcRacha(sesiones) {
+  if (!sesiones.length) return 0
+  const fechas = [...new Set(sesiones.map(s => s.fecha))].sort().reverse()
+  const hoy  = new Date().toISOString().slice(0, 10)
+  const ayer = new Date(Date.now() - 86400000).toISOString().slice(0, 10)
+  if (fechas[0] !== hoy && fechas[0] !== ayer) return 0
+  let racha = 1
+  for (let i = 0; i < fechas.length - 1; i++) {
+    const diff = Math.round((new Date(fechas[i]) - new Date(fechas[i + 1])) / 86400000)
+    if (diff === 1) racha++
+    else break
+  }
+  return racha
+}
+
+/* ── Grupos musculares (últimos 7 días) ── */
+function calcGrupos(sesiones, catMap) {
+  const corte = new Date(Date.now() - 7 * 86400000).toISOString().slice(0, 10)
+  const grupos = {}
+  for (const s of sesiones.filter(s => s.fecha >= corte)) {
+    for (const ej of s.ejercicios ?? []) {
+      const cat = catMap[ej.nombre] ?? 'Otro'
+      const n   = ej.series?.filter(x => x.completada).length ?? 0
+      grupos[cat] = (grupos[cat] ?? 0) + n
+    }
+  }
+  const total = Object.values(grupos).reduce((a, b) => a + b, 0) || 1
+  return Object.entries(grupos)
+    .sort(([, a], [, b]) => b - a)
+    .map(([cat, n]) => ({ cat, n, pct: Math.round((n / total) * 100) }))
+}
+
+/* ── Calendario mensual ── */
+function Calendario({ sesiones }) {
+  const [mes, setMes] = useState(() => {
+    const n = new Date(); return new Date(n.getFullYear(), n.getMonth(), 1)
+  })
+  const fechas  = new Set(sesiones.map(s => s.fecha))
+  const hoy     = new Date().toISOString().slice(0, 10)
+  const year    = mes.getFullYear()
+  const month   = mes.getMonth()
+  const firstDow = (new Date(year, month, 1).getDay() || 7) - 1   // 0=Lun…6=Dom
+  const daysInM  = new Date(year, month + 1, 0).getDate()
+  const mesNom   = mes.toLocaleDateString('es-ES', { month: 'long', year: 'numeric' })
+
+  const cells = []
+  for (let i = 0; i < firstDow; i++) cells.push(null)
+  for (let d = 1; d <= daysInM; d++) {
+    const f = `${year}-${String(month + 1).padStart(2, '0')}-${String(d).padStart(2, '0')}`
+    cells.push({ d, f })
+  }
+
+  return (
+    <div className="cal-wrap" style={{ marginBottom: '1rem' }}>
+      <div className="cal-header">
+        <button className="btn btn-ghost btn-sm" onClick={() => setMes(new Date(year, month - 1, 1))}>‹</button>
+        <span className="cal-title" style={{ textTransform: 'capitalize' }}>{mesNom}</span>
+        <button className="btn btn-ghost btn-sm" onClick={() => setMes(new Date(year, month + 1, 1))}>›</button>
+      </div>
+      <div className="cal-grid">
+        {['L', 'M', 'X', 'J', 'V', 'S', 'D'].map(d => <span key={d} className="cal-dow">{d}</span>)}
+        {cells.map((c, i) => (
+          <div key={i} className={`cal-day${c ? fechas.has(c.f) ? ' trained' : '' : ''}${c?.f === hoy ? ' today' : ''}`}>
+            {c?.d}
+          </div>
+        ))}
+      </div>
+    </div>
+  )
 }
 
 function ejerciciosUnicos(sesiones) {
@@ -215,8 +291,10 @@ function SesionDetalle({ sesion, onCerrar }) {
 /* ── Tab: Progreso ── */
 function TabProgreso({ userId }) {
   const { unidad, kgToDisplay } = useSettings()
+  const toast = useToast()
   const [sesiones, setSesiones]   = useState([])
   const [pesos, setPesos]         = useState([])
+  const [catMap, setCatMap]       = useState({})
   const [nuevoPeso, setNuevoPeso] = useState('')
   const [saving, setSaving]       = useState(false)
   const [loading, setLoading]     = useState(true)
@@ -226,12 +304,15 @@ function TabProgreso({ userId }) {
 
   useEffect(() => {
     async function cargar() {
-      const [{ data: ses }, { data: pes }] = await Promise.all([
+      const [{ data: ses }, { data: pes }, { data: cats }] = await Promise.all([
         supabase.from('sesiones').select('*').eq('user_id', userId).order('fecha', { ascending: false }),
         supabase.from('peso_corporal').select('peso, fecha, created_at').eq('user_id', userId).order('created_at', { ascending: false }).limit(20),
+        supabase.from('ejercicios_predefinidos').select('nombre, categoria'),
       ])
       setSesiones(ses ?? [])
       setPesos(pes ?? [])
+      const m = {}; for (const e of cats ?? []) m[e.nombre] = e.categoria
+      setCatMap(m)
       setLoading(false)
     }
     cargar()
@@ -259,11 +340,23 @@ function TabProgreso({ userId }) {
   const totalMin = sesiones.reduce((a, s) => a + (s.duracion_min ?? 0), 0)
   const pesoActual = pesos[0]?.peso
   const pesoDiff = pesos.length > 1 ? (pesos[0].peso - pesos[1].peso).toFixed(1) : null
+  const racha = calcRacha(sesiones)
 
   if (loading) return <div className="center-msg"><div className="spinner" /></div>
 
   return (
     <div>
+      {/* Racha */}
+      {racha > 0 && (
+        <div className="streak-card">
+          <span className="streak-flame">🔥</span>
+          <div>
+            <p className="streak-num">{racha} día{racha > 1 ? 's' : ''} seguido{racha > 1 ? 's' : ''}</p>
+            <p className="streak-label">racha activa</p>
+          </div>
+        </div>
+      )}
+
       {/* Mini stats */}
       <div className="pp-stats" style={{ marginBottom: '1rem' }}>
         {[
@@ -297,28 +390,46 @@ function TabProgreso({ userId }) {
       {subTab === 'historial' && (
         sesiones.length === 0
           ? <p className="s-empty">Sin sesiones aún</p>
-          : sesiones.map(s => {
-              const comp = s.ejercicios?.flatMap(e => e.series?.filter(x => x.completada)??[])??[]
-              const vol  = comp.reduce((a,x) => a+(x.pesoReal??0)*(x.repsReal??0), 0)
-              const dur  = formatDur(s.duracion_min)
-              return (
-                <article key={s.id} className="s-post" onClick={() => setAbierta(s)} style={{ cursor:'pointer' }}>
-                  {s.foto_url && (
-                    <div className="s-post-foto"><img src={s.foto_url} alt="sesión" /></div>
-                  )}
-                  <div className="s-post-body">
-                    <p className="s-post-rutina">{s.nombre}</p>
-                    <div className="s-post-pills">
-                      {dur && <span className="s-pill">⏱ {dur}</span>}
-                      <span className="s-pill">💪 {s.ejercicios?.length??0} ej.</span>
-                      {comp.length > 0 && <span className="s-pill">✓ {comp.length}</span>}
-                      {vol>0 && <span className="s-pill accent">⚡ {vol>=1000?`${(vol/1000).toFixed(1)}t`:`${vol.toFixed(0)}kg`}</span>}
+          : <>
+              <Calendario sesiones={sesiones} />
+              {sesiones.map(s => {
+                const comp = s.ejercicios?.flatMap(e => e.series?.filter(x => x.completada)??[])??[]
+                const vol  = comp.reduce((a,x) => a+(x.pesoReal??0)*(x.repsReal??0), 0)
+                const dur  = formatDur(s.duracion_min)
+                return (
+                  <article key={s.id} className="s-post">
+                    {s.foto_url && (
+                      <div className="s-post-foto" onClick={() => setAbierta(s)} style={{ cursor:'pointer' }}>
+                        <img src={s.foto_url} alt="sesión" />
+                      </div>
+                    )}
+                    <div className="s-post-body" onClick={() => setAbierta(s)} style={{ cursor:'pointer' }}>
+                      <p className="s-post-rutina">{s.nombre}</p>
+                      <div className="s-post-pills">
+                        {dur && <span className="s-pill">⏱ {dur}</span>}
+                        <span className="s-pill">💪 {s.ejercicios?.length??0} ej.</span>
+                        {comp.length > 0 && <span className="s-pill">✓ {comp.length}</span>}
+                        {vol>0 && <span className="s-pill accent">⚡ {vol>=1000?`${(vol/1000).toFixed(1)}t`:`${vol.toFixed(0)}kg`}</span>}
+                      </div>
+                      <p style={{ margin:'0.35rem 0 0', fontSize:'0.7rem', color:'var(--text3)' }}>{s.fecha}</p>
                     </div>
-                    <p style={{ margin:'0.35rem 0 0', fontSize:'0.7rem', color:'var(--text3)' }}>{s.fecha}</p>
-                  </div>
-                </article>
-              )
-            })
+                    <div style={{ padding: '0.4rem 1rem 0.6rem', borderTop: '1px solid var(--border)', display: 'flex', justifyContent: 'flex-end' }}>
+                      <button
+                        className="btn btn-ghost btn-sm"
+                        style={{ fontSize: '0.75rem', color: 'var(--text2)' }}
+                        onClick={() => {
+                          const url = `${window.location.origin}/sesion/${s.id}`
+                          navigator.clipboard.writeText(url)
+                          toast('Enlace copiado 🔗', 'ok')
+                        }}
+                      >
+                        🔗 Compartir
+                      </button>
+                    </div>
+                  </article>
+                )
+              })}
+            </>
       )}
 
       {/* Peso */}
@@ -366,13 +477,18 @@ function TabProgreso({ userId }) {
         const ejOpciones  = ejerciciosUnicos(sesiones)
         const ejActual    = ejSelec || ejOpciones[0] || ''
         const progrEj     = ejActual ? calcProgresiónEjercicio(sesiones, ejActual) : []
+        const ultimo      = progrEj[progrEj.length - 1]
+        const unRM        = ultimo && ultimo.reps > 0 && ultimo.reps < 30
+          ? Math.round(ultimo.y * (1 + ultimo.reps / 30))
+          : null
+        const grupos      = calcGrupos(sesiones, catMap)
 
         return (
           <div style={{ display: 'flex', flexDirection: 'column', gap: '1.25rem' }}>
 
             {/* Volumen semanal */}
             <div className="chart-card">
-              <p className="chart-title">Volumen semanal (t)</p>
+              <p className="chart-title">Volumen semanal (toneladas)</p>
               <MiniBar data={volSemanal} color="#ec4899" height={90} unit="t" />
             </div>
 
@@ -384,7 +500,25 @@ function TabProgreso({ userId }) {
               </div>
             )}
 
-            {/* Progresión por ejercicio */}
+            {/* Grupos musculares */}
+            {grupos.length > 0 && (
+              <div className="chart-card">
+                <p className="chart-title">Músculos — últimos 7 días</p>
+                <div style={{ display: 'flex', flexDirection: 'column', gap: '0.5rem' }}>
+                  {grupos.map(({ cat, n, pct }) => (
+                    <div key={cat} className="muscle-row">
+                      <span className="muscle-name">{cat}</span>
+                      <div className="muscle-bar-wrap">
+                        <div className="muscle-bar-fill" style={{ width: `${pct}%` }} />
+                      </div>
+                      <span className="muscle-val">{n} series</span>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            )}
+
+            {/* Progresión por ejercicio + 1RM */}
             {ejOpciones.length > 0 && (
               <div className="chart-card">
                 <p className="chart-title">Progresión por ejercicio</p>
@@ -397,6 +531,13 @@ function TabProgreso({ userId }) {
                   {ejOpciones.map(n => <option key={n} value={n}>{n}</option>)}
                 </select>
                 <MiniLine data={progrEj} color="#fbbf24" height={90} unit={` ${unidad}`} />
+                {unRM && (
+                  <div className="orm-card">
+                    <span className="orm-label">1RM estimado</span>
+                    <span className="orm-val">~{unRM} {unidad}</span>
+                    <span className="orm-hint">Fórmula de Epley · {ultimo.y} {unidad} × {ultimo.reps} reps</span>
+                  </div>
+                )}
               </div>
             )}
           </div>
@@ -602,11 +743,15 @@ function TabConexiones({ userId }) {
 /* ── Principal ── */
 export default function Perfil() {
   const { user, signOut } = useAuth()
+  const toast = useToast()
   const [tab, setTab]     = useState('progreso')
   const [profile, setProfile]               = useState(null)
   const [editingUsername, setEditingUsername] = useState(false)
   const [newUsername, setNewUsername]         = useState('')
   const [savingUsername, setSavingUsername]   = useState(false)
+  const [editingBio, setEditingBio]           = useState(false)
+  const [newBio, setNewBio]                   = useState('')
+  const [savingBio, setSavingBio]             = useState(false)
   const [uploadingAvatar, setUploadingAvatar] = useState(false)
   const avatarInputRef = useRef(null)
 
@@ -621,7 +766,17 @@ export default function Perfil() {
     setSavingUsername(true)
     const { error } = await supabase.from('profiles').update({ username: newUsername.trim() }).eq('id', user.id)
     if (!error) { setProfile(p => ({ ...p, username: newUsername.trim() })); setEditingUsername(false) }
+    else toast('Error al guardar username', 'error')
     setSavingUsername(false)
+  }
+
+  async function guardarBio(e) {
+    e.preventDefault()
+    setSavingBio(true)
+    const { error } = await supabase.from('profiles').update({ bio: newBio.trim() }).eq('id', user.id)
+    if (!error) { setProfile(p => ({ ...p, bio: newBio.trim() })); setEditingBio(false) }
+    else toast('Error al guardar bio', 'error')
+    setSavingBio(false)
   }
 
   async function onAvatarSelected(e) {
@@ -670,6 +825,35 @@ export default function Perfil() {
             </div>
           )}
           <p className="pp-bio">{user?.email}</p>
+          {/* Bio */}
+          {editingBio ? (
+            <form onSubmit={guardarBio} style={{ display: 'flex', gap: '0.4rem', alignItems: 'flex-start', marginTop: '0.4rem' }}>
+              <textarea
+                className="field"
+                style={{ padding: '0.3rem 0.6rem', fontSize: '0.82rem', resize: 'none', minHeight: '54px' }}
+                maxLength={160}
+                value={newBio}
+                onChange={e => setNewBio(e.target.value)}
+                placeholder="Tu bio (máx. 160 caracteres)"
+                autoFocus
+              />
+              <div style={{ display: 'flex', flexDirection: 'column', gap: '0.3rem' }}>
+                <button className="btn btn-primary btn-sm" type="submit" disabled={savingBio}>✓</button>
+                <button className="btn btn-ghost btn-sm" type="button" onClick={() => setEditingBio(false)}>✕</button>
+              </div>
+            </form>
+          ) : (
+            <div style={{ display: 'flex', alignItems: 'center', gap: '0.4rem', marginTop: '0.2rem' }}>
+              <p className="pp-bio" style={{ color: profile?.bio ? 'var(--text2)' : 'var(--text3)', fontStyle: profile?.bio ? 'normal' : 'italic' }}>
+                {profile?.bio || 'Sin bio'}
+              </p>
+              <button
+                className="btn btn-ghost btn-sm"
+                style={{ padding: '1px 5px', fontSize: '0.65rem' }}
+                onClick={() => { setNewBio(profile?.bio ?? ''); setEditingBio(true) }}
+              >✏️</button>
+            </div>
+          )}
         </div>
       </div>
 
@@ -689,7 +873,7 @@ export default function Perfil() {
 
 /* ── Tab Cuenta ── */
 function TabCuenta({ user, signOut }) {
-  const { unidad, setUnidad } = useSettings()
+  const { unidad, setUnidad, descansoDefault, setDescansoDefault } = useSettings()
   const [currentPwd, setCurrentPwd]   = useState('')
   const [newPwd, setNewPwd]           = useState('')
   const [confirmPwd, setConfirmPwd]   = useState('')
@@ -728,6 +912,19 @@ function TabCuenta({ user, signOut }) {
           <div className="unit-toggle">
             <button className={`unit-btn${unidad === 'kg' ? ' active' : ''}`} onClick={() => setUnidad('kg')}>kg</button>
             <button className={`unit-btn${unidad === 'lb' ? ' active' : ''}`} onClick={() => setUnidad('lb')}>lb</button>
+          </div>
+        </div>
+        <div className="perfil-menu-item">
+          <span>Descanso por defecto</span>
+          <div style={{ display: 'flex', alignItems: 'center', gap: '0.4rem' }}>
+            <input
+              type="number" min="10" max="600" step="5"
+              className="field field-sm"
+              style={{ width: '64px', textAlign: 'center' }}
+              value={descansoDefault}
+              onChange={e => setDescansoDefault(e.target.value)}
+            />
+            <span style={{ fontSize: '0.8rem', color: 'var(--text2)' }}>seg</span>
           </div>
         </div>
       </div>

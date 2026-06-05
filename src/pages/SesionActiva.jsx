@@ -3,6 +3,7 @@ import { useParams, useNavigate } from 'react-router-dom'
 import { supabase } from '../lib/supabase'
 import { useAuth } from '../contexts/AuthContext'
 import { useToast } from '../contexts/ToastContext'
+import { useSettings } from '../contexts/SettingsContext'
 import EjercicioSelector from '../components/EjercicioSelector'
 
 /* ── helpers ────────────────────────────────────────── */
@@ -138,6 +139,7 @@ export default function SesionActiva() {
   const { user }     = useAuth()
   const navigate     = useNavigate()
   const toast        = useToast()
+  const { descansoDefault } = useSettings()
 
   const [rutina, setRutina]                         = useState(null)
   const [rutinaOriginal, setRutinaOriginal]         = useState(null)
@@ -275,7 +277,7 @@ export default function SesionActiva() {
   }
 
   function addEjercicio(nombre) {
-    setEjercicios(prev => [...prev, { nombre, descanso: 90, series: [{ repsReal: 10, pesoReal: 0, prevReps: null, prevPeso: null, completada: false }] }])
+    setEjercicios(prev => [...prev, { nombre, descanso: descansoDefault, series: [{ repsReal: 10, pesoReal: 0, prevReps: null, prevPeso: null, completada: false }] }])
     setShowSelectorEj(false)
   }
 

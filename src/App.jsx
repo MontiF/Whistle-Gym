@@ -7,6 +7,7 @@ import Auth from './pages/Auth'
 import Inicio from './pages/Inicio'
 import Entrenar from './pages/Entrenar'
 import SesionActiva from './pages/SesionActiva'
+import SesionPublica from './pages/SesionPublica'
 import Perfil from './pages/Perfil'
 import PerfilPublico from './pages/PerfilPublico'
 
@@ -36,6 +37,7 @@ export default function App() {
                 <Route path="/entrenar" element={<Entrenar />} />
                 <Route path="/perfil"   element={<Perfil />} />
                 <Route path="/usuario/:userId" element={<PerfilPublico />} />
+                <Route path="/sesion/:id" element={<SesionPublica />} />
               </Route>
               <Route path="/entrenar/:rutinaId" element={<ProtectedRoute><SesionActiva /></ProtectedRoute>} />
             </Routes>
